@@ -11,16 +11,22 @@
 #'   `min.hl.points` points, then one more, etc.) and reports the best one.
 #'   Here the same fits are repeated with `PKNCA::pk.calc.half.life()`. A
 #'   profile is flagged when another window with lambda-z > 0 has an adjusted
-#'   R-squared within 0.02 of the selected fit (or higher), while its
+#'   R-squared within 0.005 of the selected fit (or higher), while its
 #'   half-life differs by more than 20%. This is also evaluated for profiles
 #'   with manually selected points (`include_lambda_z`), where the manual fit
 #'   is compared to the automatic tail windows.
 #' - `leave_one_out`: each quantifiable point in a profile is dropped in turn
 #'   and the NCA is repeated. A profile is flagged when dropping a single
-#'   point changes Cmax or AUClast by more than 15%, or half-life or AUCinf
-#'   (observed or predicted) by more than 20%. Profiles with fewer than 6 quantifiable points are
-#'   skipped. Only parameters that were part of the original NCA for the
-#'   interval are compared.
+#'   point changes Cmax by more than 30%, AUClast by more than 20%, AUCinf
+#'   (observed or predicted) by more than 40%, or half-life by more than 50%.
+#'   The first and last quantifiable point of a profile are not dropped,
+#'   since removing these shortens the profile and changes the results by
+#'   construction. The change in half-life is only used for points that are
+#'   not part of the lambda-z fit: removing one of the few points of the fit
+#'   reflects how well lambda-z is determined rather than an anomalous point
+#'   (the effect of these points is still evaluated through AUCinf). Profiles
+#'   with fewer than 6 quantifiable points are skipped. Only parameters that
+#'   were part of the original NCA for the interval are compared.
 #' - `partial_auc`: for NCA intervals with a finite end (or the intervals in
 #'   `partial_auc`), flags when the sample at the start or end of the interval
 #'   is missing or was drawn outside the time window (see `time_deviation`),
@@ -34,11 +40,12 @@
 #'   Both lambda-z checks are only evaluated for intervals for which lambda-z
 #'   was calculated. For multi-dose data, where PKNCA selects the intervals
 #'   from the dosing schedule, this is usually only the last interval or none.
-#' - `secondary_peak`: after the first decline in a profile, flags a
-#'   concentration that is more than 20% above the preceding trough and more
-#'   than 5% of Cmax, with both the trough and the peak at or above the LLOQ.
+#' - `secondary_peak`: after Tmax, flags a concentration that is more than
+#'   20% above a preceding trough and more than 5% of Cmax, with both the
+#'   trough and the peak at or above the LLOQ. Rises before Tmax (e.g. a dip
+#'   during absorption) are not flagged.
 #'   When several doses are given within an NCA interval, each dosing interval
-#'   is evaluated separately, using the Cmax of that dosing interval.
+#'   is evaluated separately, using the Cmax and Tmax of that dosing interval.
 #' - `time_deviation`: flags samples where the actual time differs from the
 #'   nominal time by more than the larger of 10 minutes and 20% of the nominal
 #'   time after dose. Requires nominal times. Nominal times before 0 are set
@@ -70,8 +77,8 @@
 #' the intervals to evaluate in the `partial_auc` check. By default, all NCA
 #' intervals with a finite end are evaluated.
 #' @param thresholds named list to override the default thresholds:
-#' `lambda_z_adj_r_squared` (0.02), `lambda_z_half_life` (0.2), `loo_cmax`
-#' (0.15), `loo_auclast` (0.15), `loo_half_life` (0.2), `loo_aucinf` (0.2),
+#' `lambda_z_adj_r_squared` (0.005), `lambda_z_half_life` (0.2), `loo_cmax`
+#' (0.3), `loo_auclast` (0.2), `loo_half_life` (0.5), `loo_aucinf` (0.4),
 #' `loo_min_points` (6), `peak_rise` (0.2), `peak_cmax_fraction` (0.05),
 #' `time_abs_minutes` (10), `time_rel` (0.2), `consecutive_missing` (2).
 #' @param time_unit unit of the time column, e.g. `"h"`, `"min"` or `"day"`,
@@ -218,12 +225,12 @@ nca_check_names <- function() {
 #' @noRd
 nca_check_thresholds <- function(thresholds = list()) {
   defaults <- list(
-    lambda_z_adj_r_squared = 0.02,
+    lambda_z_adj_r_squared = 0.005,
     lambda_z_half_life = 0.2,
-    loo_cmax = 0.15,
-    loo_auclast = 0.15,
-    loo_half_life = 0.2,
-    loo_aucinf = 0.2,
+    loo_cmax = 0.3,
+    loo_auclast = 0.2,
+    loo_half_life = 0.5,
+    loo_aucinf = 0.4,
     loo_min_points = 6,
     peak_rise = 0.2,
     peak_cmax_fraction = 0.05,
@@ -737,6 +744,9 @@ nca_check_secondary_peak <- function(p, prof, ctx, thr) {
       if(!any(x$.quant)) return(NULL)
       cmax <- max(x$.conc[x$.quant])
     }
+    ## only evaluate the profile from Tmax onwards
+    if(!any(x$.quant)) return(NULL)
+    x <- x[which.max(ifelse(x$.quant, x$.conc, -Inf)):nrow(x), , drop = FALSE]
     nca_find_secondary_peak(x$.conc, x$.time, cmax, thr, quant = x$.quant)
   })
   peaks <- dplyr::bind_rows(peaks)
@@ -934,10 +944,21 @@ nca_check_leave_one_out <- function(ctx, thr, verbose = FALSE) {
     if(has_impute_col) {
       interval$impute <- as.character(orig_intervals[[impute]])[interval_row]
     }
+    ## The first and last quantifiable point are not dropped: this shortens
+    ## the profile, which changes the results by construction
+    drop_rows <- drop_rows[-c(1, length(drop_rows))]
+    ## Points that are part of the lambda-z fit
+    time_first <- p$start + nca_w(prof$w, "lambda.z.time.first")
+    fit_rows <- if(any(prof$points$.incl_hl)) {
+      prof$points$.row[prof$points$.incl_hl]
+    } else {
+      prof$points$.row[prof$points$.time >= time_first - 1e-8 & !is.na(time_first)]
+    }
     for(drop_row in c(NA, drop_rows)) {
       loo_id <- loo_id + 1
       reps[[loo_id]] <- data.frame(
-        .loo_id = loo_id, .profile = i, .row = drop_row, .interval_row = interval_row
+        .loo_id = loo_id, .profile = i, .row = drop_row, .interval_row = interval_row,
+        .in_fit = drop_row %in% fit_rows
       )
       intervals[[loo_id]] <- cbind(interval, .loo_id = loo_id, row.names = NULL)
       rows[[loo_id]] <- prof$group$.row[!prof$group$.row %in% drop_row]
@@ -1088,9 +1109,12 @@ nca_check_leave_one_out <- function(ctx, thr, verbose = FALSE) {
     ref <- loo[[paste0(param, ".ref")]]
     change <- ifelse(!is.na(ref) & ref != 0, loo[[param]] / ref - 1, NA_real_)
     details[[paste0(gsub(".", "_", param, fixed = TRUE), "_change")]] <- change
-    flag <- flag | (abs(change) > thr_params[[param]]) %in% TRUE
+    ## the change in half-life is only used for points outside the lambda-z fit
+    use <- if(param == "half.life") !loo$.in_fit else TRUE
+    flag <- flag | (use & abs(change) > thr_params[[param]]) %in% TRUE
     evaluated <- evaluated | !is.na(change)
   }
+  details$in_lambda_z_fit <- loo$.in_fit
   details$flag <- flag
   ## profiles without any valid comparison stay `NA` (not evaluated)
   flagged <- tapply(flag, loo$.profile, any)

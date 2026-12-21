@@ -54,7 +54,9 @@ test_that("lambda-z ambiguity: fits reproduce PKNCA and ambiguous tails are flag
     data.frame(ID = 1, TIME = t, NTIME = t, DV = conc, AMT = 0, EVID = 0)
   )
   nca <- run_check_nca_data(d, no_dots = FALSE)
-  chk <- check_nca(nca, checks = "lambda_z_ambiguity")
+  ## not flagged with the default tolerance for adjusted R-squared (0.005)
+  expect_false(check_nca(nca, checks = "lambda_z_ambiguity")$summary$lambda_z_ambiguity)
+  chk <- check_nca(nca, checks = "lambda_z_ambiguity", thresholds = list(lambda_z_adj_r_squared = 0.02))
   fits <- chk$details$lambda_z_ambiguity
   expect_true(chk$summary$lambda_z_ambiguity)
 
@@ -116,14 +118,15 @@ test_that("leave-one-out flags an anomalous point and reproduces the original NC
 
   expect_equal(chk$summary$leave_one_out, c(FALSE, TRUE, FALSE))
   loo <- chk$details$leave_one_out
-  ## one row for each quantifiable point
-  expect_equal(nrow(loo), sum(d$EVID == 0 & d$DV > 0))
+  ## one row for each quantifiable point, except the first and last
+  expect_equal(nrow(loo), sum(d$EVID == 0 & d$DV > 0) - 2 * 3)
+  expect_false(any(loo$time %in% c(0.25, 24)))
   flagged <- loo[loo$flag, ]
   expect_equal(unique(flagged$ID), 2)
   expect_true(4 %in% flagged$time)
   at_outlier <- loo[loo$ID == 2 & loo$time == 4, ]
-  expect_true(abs(at_outlier$cmax_change) > 0.15)
-  expect_true(abs(at_outlier$auclast_change) > 0.15)
+  expect_true(abs(at_outlier$cmax_change) > 0.3)
+  expect_true(abs(at_outlier$auclast_change) > 0.2)
 
   ## removing the outlier in the input data gives the same change in Cmax
   nca_drop <- run_check_nca_data(d[!outlier, ], no_dots = FALSE)
@@ -411,7 +414,8 @@ test_that("check_nca() evaluates each dosing interval of multi-dose data", {
     paste(x$ID, x$start)
   }
   expect_equal(flagged("leave_one_out"), "2 24")
-  expect_equal(flagged("secondary_peak"), "2 24")
+  ## the outlier is the Cmax of the interval, not a secondary peak
+  expect_equal(flagged("secondary_peak"), character(0))
   expect_equal(flagged("time_deviation"), "3 24")
   expect_equal(flagged("partial_auc"), "1 24")
   dev <- chk2$details$time_deviation
@@ -512,7 +516,7 @@ test_that("check_nca() handles PKNCA results created directly", {
   expect_equal(chk$summary$analyte, c("A", "B", "A", "B"))
   expect_equal(chk$summary$secondary_peak, c(FALSE, FALSE, FALSE, TRUE))
   expect_false(anyNA(chk$summary$leave_one_out))
-  expect_equal(nrow(chk$details$leave_one_out), sum(d$conc > 0))
+  expect_equal(nrow(chk$details$leave_one_out), sum(d$conc > 0) - 2 * 4)
   ## time unit from the units stored with the data: 9 min is within 10 min
   expect_equal(min(chk$details$time_deviation$tolerance), 10)
   expect_false(any(chk$summary$time_deviation))
@@ -575,7 +579,7 @@ test_that("leave-one-out handles subjects without doses and interval columns", {
   PKNCA::PKNCA.options(keep_interval_cols = "label")
   chk <- check_nca(res, checks = "leave_one_out")
   expect_equal(chk$summary$leave_one_out, c(NA, FALSE))
-  expect_equal(nrow(chk$details$leave_one_out), 6)
+  expect_equal(nrow(chk$details$leave_one_out), 4)
 })
 
 test_that("partial AUC check uses the Tmax of the analysis and needs nominal times", {
@@ -776,4 +780,33 @@ test_that("an inferred dose is planned at time 0", {
   expect_equal(at_sample$nominal_time_after_dose, 3)
   expect_equal(at_sample$tolerance, 0.6)
   expect_false(at_sample$flag)
+})
+
+test_that("leave-one-out only uses the half-life for points outside the lambda-z fit", {
+  d <- make_check_nca_data(n = 1)
+  ## point in the terminal phase that strongly affects the half-life
+  d$DV[d$EVID == 0 & d$TIME == 16] <- d$DV[d$EVID == 0 & d$TIME == 16] * 3
+  nca <- run_check_nca_data(d, no_dots = FALSE)
+  ## only look at the half-life, with a low threshold
+  thresholds <- list(loo_half_life = 0.01, loo_cmax = Inf, loo_auclast = Inf, loo_aucinf = Inf)
+  chk <- check_nca(nca, checks = "leave_one_out", thresholds = thresholds)
+  loo <- chk$details$leave_one_out
+  res <- as.data.frame(attr(nca, "PKNCA_object")$result)
+  time_first <- res$PPORRES[res$PPTESTCD == "lambda.z.time.first"]
+  expect_equal(loo$in_lambda_z_fit, loo$time >= time_first)
+  expect_true(any(loo$in_lambda_z_fit) && any(!loo$in_lambda_z_fit))
+  ## points in the fit change the half-life, but are not flagged for it
+  in_fit <- loo[loo$in_lambda_z_fit, ]
+  expect_true(any(abs(in_fit$half_life_change) > 0.01))
+  expect_false(any(in_fit$flag))
+  outside <- loo[!loo$in_lambda_z_fit, ]
+  expect_equal(outside$flag, abs(outside$half_life_change) > 0.01)
+})
+
+test_that("secondary peaks are only evaluated after Tmax", {
+  d <- make_check_nca_data(n = 1)
+  ## dip during absorption, followed by the main peak
+  d$DV[d$EVID == 0 & d$TIME == 0.5] <- 0.5
+  nca <- run_check_nca_data(d)
+  expect_false(check_nca(nca, checks = "secondary_peak")$summary$secondary_peak)
 })

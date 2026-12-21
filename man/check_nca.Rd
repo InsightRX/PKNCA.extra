@@ -41,8 +41,8 @@ the intervals to evaluate in the \code{partial_auc} check. By default, all NCA
 intervals with a finite end are evaluated.}
 
 \item{thresholds}{named list to override the default thresholds:
-\code{lambda_z_adj_r_squared} (0.02), \code{lambda_z_half_life} (0.2), \code{loo_cmax}
-(0.15), \code{loo_auclast} (0.15), \code{loo_half_life} (0.2), \code{loo_aucinf} (0.2),
+\code{lambda_z_adj_r_squared} (0.005), \code{lambda_z_half_life} (0.2), \code{loo_cmax}
+(0.3), \code{loo_auclast} (0.2), \code{loo_half_life} (0.5), \code{loo_aucinf} (0.4),
 \code{loo_min_points} (6), \code{peak_rise} (0.2), \code{peak_cmax_fraction} (0.05),
 \code{time_abs_minutes} (10), \code{time_rel} (0.2), \code{consecutive_missing} (2).}
 
@@ -76,16 +76,22 @@ leave-one-out check re-runs PKNCA, and does so in a single run.
 \code{min.hl.points} points, then one more, etc.) and reports the best one.
 Here the same fits are repeated with \code{PKNCA::pk.calc.half.life()}. A
 profile is flagged when another window with lambda-z > 0 has an adjusted
-R-squared within 0.02 of the selected fit (or higher), while its
+R-squared within 0.005 of the selected fit (or higher), while its
 half-life differs by more than 20\%. This is also evaluated for profiles
 with manually selected points (\code{include_lambda_z}), where the manual fit
 is compared to the automatic tail windows.
 \item \code{leave_one_out}: each quantifiable point in a profile is dropped in turn
 and the NCA is repeated. A profile is flagged when dropping a single
-point changes Cmax or AUClast by more than 15\%, or half-life or AUCinf
-(observed or predicted) by more than 20\%. Profiles with fewer than 6 quantifiable points are
-skipped. Only parameters that were part of the original NCA for the
-interval are compared.
+point changes Cmax by more than 30\%, AUClast by more than 20\%, AUCinf
+(observed or predicted) by more than 40\%, or half-life by more than 50\%.
+The first and last quantifiable point of a profile are not dropped,
+since removing these shortens the profile and changes the results by
+construction. The change in half-life is only used for points that are
+not part of the lambda-z fit: removing one of the few points of the fit
+reflects how well lambda-z is determined rather than an anomalous point
+(the effect of these points is still evaluated through AUCinf). Profiles
+with fewer than 6 quantifiable points are skipped. Only parameters that
+were part of the original NCA for the interval are compared.
 \item \code{partial_auc}: for NCA intervals with a finite end (or the intervals in
 \code{partial_auc}), flags when the sample at the start or end of the interval
 is missing or was drawn outside the time window (see \code{time_deviation}),
@@ -99,11 +105,12 @@ lambda-z regression.
 Both lambda-z checks are only evaluated for intervals for which lambda-z
 was calculated. For multi-dose data, where PKNCA selects the intervals
 from the dosing schedule, this is usually only the last interval or none.
-\item \code{secondary_peak}: after the first decline in a profile, flags a
-concentration that is more than 20\% above the preceding trough and more
-than 5\% of Cmax, with both the trough and the peak at or above the LLOQ.
+\item \code{secondary_peak}: after Tmax, flags a concentration that is more than
+20\% above a preceding trough and more than 5\% of Cmax, with both the
+trough and the peak at or above the LLOQ. Rises before Tmax (e.g. a dip
+during absorption) are not flagged.
 When several doses are given within an NCA interval, each dosing interval
-is evaluated separately, using the Cmax of that dosing interval.
+is evaluated separately, using the Cmax and Tmax of that dosing interval.
 \item \code{time_deviation}: flags samples where the actual time differs from the
 nominal time by more than the larger of 10 minutes and 20\% of the nominal
 time after dose. Requires nominal times. Nominal times before 0 are set
