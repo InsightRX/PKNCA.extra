@@ -114,7 +114,7 @@ check_nca <- function(
   time_unit = NULL,
   verbose = FALSE
 ) {
-  checks <- match.arg(checks, nca_check_names(), several.ok = TRUE)
+  checks <- unique(match.arg(checks, nca_check_names(), several.ok = TRUE))
   res <- if(inherits(nca, "PKNCAresults")) nca else attr(nca, "PKNCA_object")
   if(!inherits(res, "PKNCAresults")) {
     cli::cli_abort("`nca` should be the output from `run_nca()` or a `PKNCAresults` object.")
@@ -122,6 +122,10 @@ check_nca <- function(
   if(!is.null(partial_auc) &&
      (!inherits(partial_auc, "data.frame") || !all(c("start", "end") %in% names(partial_auc)))) {
     cli::cli_abort("`partial_auc` should be a data.frame with columns `start` and `end`.")
+  }
+  if(nrow(as.data.frame(res$result)) == 0 ||
+     !all(c("start", "end", "PPTESTCD", "PPORRES") %in% names(res$result))) {
+    cli::cli_abort("The NCA results do not contain any calculated parameters, nothing to check.")
   }
   if("data_sparse" %in% names(res$data$conc)) {
     cli::cli_abort("`check_nca()` does not support sparse NCA results.")
@@ -267,7 +271,11 @@ nca_minutes_per_time_unit <- function(unit) {
 #' @noRd
 nca_key <- function(df, cols) {
   if(length(cols) == 0) return(rep("all", nrow(df)))
-  do.call(paste, c(unname(as.list(as.data.frame(df)[, cols, drop = FALSE])), sep = "\r"))
+  ## keep missing values distinct from the literal value "NA"
+  values <- lapply(unname(as.list(as.data.frame(df)[, cols, drop = FALSE])), function(x) {
+    ifelse(is.na(x), "\001NA", as.character(x))
+  })
+  do.call(paste, c(values, sep = "\r"))
 }
 
 #' Are the values in `x` present in `table`, allowing for rounding errors
@@ -346,6 +354,12 @@ nca_check_context <- function(res, nominal_time, lloq, time_unit, thresholds) {
         rep(0, nrow(dose_df))
       }
       dose$.duration <- ifelse(is.na(duration), 0, duration)
+      ## nominal dose time if available, used for the nominal time after dose
+      dose$.nominal <- dose$.time
+      if(length(dose_cols$time.nominal) == 1 && dose_cols$time.nominal %in% names(dose_df)) {
+        dose_nominal <- as.numeric(dose_df[[dose_cols$time.nominal]])
+        dose$.nominal <- ifelse(is.na(dose_nominal), dose$.time, dose_nominal)
+      }
       dose_excluded <- if(length(dose_cols$exclude) == 1 && dose_cols$exclude %in% names(dose_df)) {
         is_excluded(dose_df[[dose_cols$exclude]])
       } else {
@@ -412,7 +426,7 @@ nca_check_context <- function(res, nominal_time, lloq, time_unit, thresholds) {
     if(!is.null(dose)) {
       dose_key <- nca_key(pts, dose_groups)
       for(key in unique(dose_key)) {
-        dose_times <- sort(dose_by_key[[key]]$.time)
+        dose_times <- sort(dose_by_key[[key]]$.nominal)
         if(length(dose_times) == 0) next
         idx <- which(dose_key == key)
         last_dose <- findInterval(pts$.nominal[idx], dose_times, left.open = TRUE)
@@ -480,13 +494,14 @@ nca_w <- function(w, name) {
 #' for ties (`first.tmax` option)
 #' @noRd
 nca_observed_tmax <- function(points, start, options = list()) {
-  ok <- !is.na(points$.conc) & !is.na(points$.time)
-  if(!any(ok)) return(NA_real_)
+  points <- points[!is.na(points$.conc) & !is.na(points$.time), , drop = FALSE]
+  if(nrow(points) == 0) return(NA_real_)
+  points <- points[order(points$.time), , drop = FALSE]
   if(is.null(options)) options <- list()
   tmax <- tryCatch(
     suppressWarnings(PKNCA::pk.calc.tmax(
-      conc = points$.conc[ok],
-      time = points$.time[ok],
+      conc = points$.conc,
+      time = points$.time,
       options = options,
       check = FALSE
     )),
@@ -512,19 +527,23 @@ nca_check_lambda_z_ambiguity <- function(p, prof, ctx, thr) {
   }
   if(is.na(selected$half_life)) selected$half_life <- log(2) / selected$lambda_z
 
-  ## Apply the BLQ and missing value rules of the analysis first, since these
-  ## can replace BLQ or missing concentrations with a positive value
+  ## Remove the points excluded from lambda-z, then apply the BLQ and missing
+  ## value rules of the analysis (as PKNCA does), since these can replace BLQ
+  ## or missing concentrations with a positive value
+  d <- d[!d$.excl_hl, , drop = FALSE]
   cleaned <- tryCatch(
     suppressWarnings(PKNCA::clean.conc.blq(
       conc = d$.conc,
       time = d$.time,
-      .excl_hl = d$.excl_hl,
       options = ctx$options
     )),
     error = function(e) NULL
   )
   if(!is.null(cleaned)) {
-    d <- data.frame(.time = cleaned$time, .conc = cleaned$conc, .excl_hl = cleaned$.excl_hl)
+    d <- data.frame(.time = cleaned$time, .conc = cleaned$conc)
+  }
+  if(nrow(d) == 0) {
+    return(list(flag = NA, details = NULL))
   }
 
   ## Candidate points, selected the same way as PKNCA::pk.calc.half.life()
@@ -536,7 +555,7 @@ nca_check_lambda_z_ambiguity <- function(p, prof, ctx, thr) {
   if(is.na(tlast)) tlast <- max(time_rel[positive])
   allow_tmax <- isTRUE(PKNCA::PKNCA.choose.option("allow.tmax.in.half.life", options = ctx$options))
   min_points <- PKNCA::PKNCA.choose.option("min.hl.points", options = ctx$options)
-  keep <- positive & !d$.excl_hl & if(allow_tmax) time_rel >= tmax else time_rel > tmax
+  keep <- positive & if(allow_tmax) time_rel >= tmax else time_rel > tmax
   if(!is.null(prof$doses)) {
     in_interval <- prof$doses$.time >= p$start & prof$doses$.time < p$end
     if(any(in_interval)) {
@@ -607,11 +626,8 @@ nca_check_tmax_in_lambda_z <- function(p, prof, ctx, thr) {
   ## Points used in the fit: the manually selected points if there are any,
   ## otherwise all eligible points from the first point of the fit
   time_rel <- d$.time - p$start
-  used <- if(any(d$.incl_hl)) {
-    d$.incl_hl
-  } else {
-    !is.na(d$.conc) & d$.conc > 0 & !d$.excl_hl & time_rel >= time_first - 1e-8
-  }
+  eligible <- if(any(d$.incl_hl)) d$.incl_hl else !d$.excl_hl
+  used <- eligible & !is.na(d$.conc) & d$.conc > 0 & time_rel >= time_first - 1e-8
   flag <- any(used & abs(time_rel - tmax) < 1e-8)
   list(
     flag = flag,
@@ -840,6 +856,8 @@ nca_check_leave_one_out <- function(ctx, thr, verbose = FALSE) {
   ## in the intervals with the method for each interval
   impute <- ctx$res$data$impute
   if(length(impute) != 1 || is.na(impute)) impute <- NULL
+  ## (PKNCA uses the column `impute` when no imputation is specified)
+  if(is.null(impute) && "impute" %in% names(orig_intervals)) impute <- "impute"
   has_impute_col <- !is.null(impute) && impute %in% names(orig_intervals)
   interval_groups <- intersect(groups, names(orig_intervals))
 

@@ -619,3 +619,48 @@ test_that("check_nca() rejects profiles it cannot identify", {
   ))
   expect_error(check_nca(res), "not uniquely identified")
 })
+
+test_that("check_nca() handles repeated checks and empty results", {
+  d <- make_check_nca_data(n = 1)
+  nca <- run_check_nca_data(d)
+  chk <- check_nca(nca, checks = c("secondary_peak", "tmax_in_lambda_z", "secondary_peak"))
+  expect_named(chk$details, c("secondary_peak", "tmax_in_lambda_z"))
+  expect_false(chk$summary$any_flag)
+  res <- attr(nca, "PKNCA_object")
+  res$result <- res$result[0, ]
+  expect_error(check_nca(res), "nothing to check")
+  ## missing group values are not confused with the literal value "NA"
+  expect_false(identical(
+    nca_key(data.frame(a = NA_character_), "a"),
+    nca_key(data.frame(a = "NA"), "a")
+  ))
+})
+
+test_that("leave-one-out keeps an interval imputation column that is used implicitly", {
+  d <- data.frame(id = 1, t = c(1, 2, 3, 4, 6, 8, 12), conc = c(10, 9, 7.5, 6, 4, 2.4, 1.1))
+  data_obj <- PKNCA::PKNCAdata(
+    PKNCA::PKNCAconc(d, conc ~ t | id),
+    intervals = data.frame(start = 0, end = Inf, auclast = TRUE, impute = "start_conc0")
+  )
+  res <- suppressMessages(PKNCA::pk.nca(data_obj))
+  chk <- check_nca(res, checks = "leave_one_out")
+  ## without imputation at the start of the interval, AUClast is not
+  ## calculated and nothing could be compared
+  expect_false(is.na(chk$summary$leave_one_out))
+  expect_false(anyNA(chk$details$leave_one_out$auclast_change))
+})
+
+test_that("nominal dose times are used for the time after dose", {
+  d <- make_check_nca_data(n = 1)
+  ## dose given 1 hour late, sample planned at 0.5 h taken at 1.2 h
+  d$TIME[d$EVID == 1] <- 1
+  d$TIME[d$EVID == 0 & d$NTIME == 0.5] <- 1.2
+  d <- d[!(d$EVID == 0 & d$NTIME %in% c(0.75, 1)), ]
+  d <- d[order(d$TIME, -d$EVID), ]
+  nca <- suppressWarnings(run_check_nca_data(d))
+  dev <- check_nca(nca, checks = "time_deviation")$details$time_deviation
+  at_sample <- dev[dev$nominal_time == 0.5, ]
+  expect_equal(at_sample$nominal_time_after_dose, 0.5)
+  expect_equal(at_sample$tolerance, 10 / 60)
+  expect_true(at_sample$flag)
+})

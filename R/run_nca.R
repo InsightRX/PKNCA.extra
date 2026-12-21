@@ -88,7 +88,8 @@
 #' as list object. Requires at least entries for `subject_id`, `time`, `conc`, 
 #' `dose`. Optional entries are: `visit`, `route`, `duration`, `time_nominal`
 #' and `lloq`. `time_nominal` should be a column in the PK data with the
-#' nominal (planned) sampling times and `lloq` a column with the lower limit of
+#' nominal (planned) sampling times (if also present in the dose data, it is
+#' used as the nominal dose time) and `lloq` a column with the lower limit of
 #' quantification, both are used for the checks (see `checks`). `route`
 #' should be a column in the dose data with the route of administration (e.g.
 #' "IV", "intravenous", "oral"); intravenous routes are mapped to PKNCA's
@@ -553,6 +554,9 @@ run_nca <- function(
     }
     if(!is.null(dictionary$duration) && dictionary$duration %in% names(dose_data)) {
       pknca_dose_args$duration <- dictionary$duration
+    }
+    if(!is.null(dictionary$time_nominal) && dictionary$time_nominal %in% names(dose_data)) {
+      pknca_dose_args$time.nominal <- dictionary$time_nominal
     }
     dose_obj <- do.call(PKNCA::PKNCAdose, pknca_dose_args)
   } else {
