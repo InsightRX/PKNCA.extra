@@ -38,7 +38,7 @@
 #'   concentration that is more than 20% above the preceding trough and more
 #'   than 5% of Cmax, with both the trough and the peak at or above the LLOQ.
 #'   When several doses are given within an NCA interval, each dosing interval
-#'   is evaluated separately.
+#'   is evaluated separately, using the Cmax of that dosing interval.
 #' - `time_deviation`: flags samples where the actual time differs from the
 #'   nominal time by more than the larger of 10 minutes and 20% of the nominal
 #'   time after dose. Requires nominal times. Nominal times before 0 are set
@@ -444,6 +444,7 @@ nca_check_context <- function(res, nominal_time, lloq, time_unit, thresholds) {
 
   list(
     res = res,
+    intervals = as.data.frame(res$data$intervals),
     options = res$data$options,
     groups = groups,
     subject = cols$subject,
@@ -483,6 +484,35 @@ nca_profile_data <- function(ctx, p) {
   )
 }
 
+#' Row number of the interval specification that was used for a profile
+#' (`NA` if it cannot be found)
+#' @noRd
+nca_interval_row <- function(ctx, p) {
+  intervals <- ctx$intervals
+  if(!all(c("start", "end") %in% names(intervals))) return(NA_integer_)
+  match_interval <- intervals$start == p$start & intervals$end == p$end
+  interval_groups <- intersect(ctx$groups, names(intervals))
+  if(length(interval_groups) > 0) {
+    match_interval <- match_interval &
+      nca_key(intervals, interval_groups) == nca_key(p, interval_groups)
+  }
+  which(match_interval %in% TRUE)[1]
+}
+
+#' PKNCA options for a profile: options of the analysis, with any overrides
+#' specified as columns in the interval specification
+#' @noRd
+nca_profile_options <- function(ctx, p) {
+  options <- ctx$options
+  row <- nca_interval_row(ctx, p)
+  if(is.na(row)) return(options)
+  for(name in c("min.hl.points", "allow.tmax.in.half.life", "first.tmax")) {
+    value <- ctx$intervals[[name]][row]
+    if(length(value) == 1 && !is.na(value)) options[[name]] <- value
+  }
+  options
+}
+
 #' Value of a parameter in the NCA results of a profile
 #' @noRd
 nca_w <- function(w, name) {
@@ -516,6 +546,7 @@ nca_observed_tmax <- function(points, start, options = list()) {
 nca_check_lambda_z_ambiguity <- function(p, prof, ctx, thr) {
   w <- prof$w
   d <- prof$points
+  options <- nca_profile_options(ctx, p)
   selected <- list(
     lambda_z = nca_w(w, "lambda.z"),
     adj_r_squared = nca_w(w, "adj.r.squared"),
@@ -535,7 +566,7 @@ nca_check_lambda_z_ambiguity <- function(p, prof, ctx, thr) {
     suppressWarnings(PKNCA::clean.conc.blq(
       conc = d$.conc,
       time = d$.time,
-      options = ctx$options
+      options = options
     )),
     error = function(e) NULL
   )
@@ -550,11 +581,11 @@ nca_check_lambda_z_ambiguity <- function(p, prof, ctx, thr) {
   time_rel <- d$.time - p$start
   positive <- !is.na(d$.conc) & d$.conc > 0
   tmax <- nca_w(w, "tmax")
-  if(is.na(tmax)) tmax <- nca_observed_tmax(d, p$start, ctx$options)
+  if(is.na(tmax)) tmax <- nca_observed_tmax(d, p$start, options)
   tlast <- nca_w(w, "tlast")
   if(is.na(tlast)) tlast <- max(time_rel[positive])
-  allow_tmax <- isTRUE(PKNCA::PKNCA.choose.option("allow.tmax.in.half.life", options = ctx$options))
-  min_points <- PKNCA::PKNCA.choose.option("min.hl.points", options = ctx$options)
+  allow_tmax <- isTRUE(PKNCA::PKNCA.choose.option("allow.tmax.in.half.life", options = options))
+  min_points <- PKNCA::PKNCA.choose.option("min.hl.points", options = options)
   keep <- positive & if(allow_tmax) time_rel >= tmax else time_rel > tmax
   if(!is.null(prof$doses)) {
     in_interval <- prof$doses$.time >= p$start & prof$doses$.time < p$end
@@ -581,7 +612,7 @@ nca_check_lambda_z_ambiguity <- function(p, prof, ctx, thr) {
           tmax = tmax,
           tlast = tlast,
           manually.selected.points = TRUE,
-          options = ctx$options,
+          options = options,
           check = FALSE
         )
       ),
@@ -628,7 +659,14 @@ nca_check_tmax_in_lambda_z <- function(p, prof, ctx, thr) {
   time_rel <- d$.time - p$start
   eligible <- if(any(d$.incl_hl)) d$.incl_hl else !d$.excl_hl
   used <- eligible & !is.na(d$.conc) & d$.conc > 0 & time_rel >= time_first - 1e-8
-  flag <- any(used & abs(time_rel - tmax) < 1e-8)
+  at_tmax <- abs(time_rel - tmax) < 1e-8
+  flag <- if(any(at_tmax)) {
+    any(used & at_tmax)
+  } else {
+    ## Tmax is not an observed sample but an imputed concentration (e.g. at
+    ## the start of the interval): part of the fit if within the fitted range
+    time_first <= tmax + 1e-8
+  }
   list(
     flag = flag,
     details = data.frame(
@@ -643,8 +681,11 @@ nca_check_tmax_in_lambda_z <- function(p, prof, ctx, thr) {
 
 #' Find a secondary peak in a series of concentrations
 #'
-#' The trough is the lowest concentration since the first decline. Both the
-#' trough and the peak need to be quantifiable.
+#' After the first decline, each concentration is compared to the troughs
+#' before it. A trough is a concentration that is the lowest up to the peak.
+#' Both the trough and the peak need to be quantifiable, so a rise from a
+#' trough below the LLOQ is not flagged, but a later rebound from a
+#' quantifiable trough is.
 #' @noRd
 nca_find_secondary_peak <- function(conc, time, cmax, thr, quant = rep(TRUE, length(conc))) {
   n <- length(conc)
@@ -652,22 +693,24 @@ nca_find_secondary_peak <- function(conc, time, cmax, thr, quant = rep(TRUE, len
   first_decline <- which(diff(conc) < 0)[1] + 1
   if(is.na(first_decline) || first_decline >= n) return(NULL)
   best <- NULL
-  trough_idx <- first_decline
   for(j in (first_decline + 1):n) {
-    if(conc[j - 1] < conc[trough_idx]) trough_idx <- j - 1
-    trough <- conc[trough_idx]
-    if(!quant[trough_idx] || !quant[j] || trough <= 0) next
-    rise <- conc[j] / trough - 1
-    if(rise > thr$peak_rise && conc[j] > thr$peak_cmax_fraction * cmax &&
-       (is.null(best) || rise > best$rise)) {
-      best <- data.frame(
-        trough_time = time[trough_idx],
-        trough_conc = trough,
-        peak_time = time[j],
-        peak_conc = conc[j],
-        rise = rise,
-        fraction_of_cmax = conc[j] / cmax
-      )
+    if(!quant[j] || conc[j] <= thr$peak_cmax_fraction * cmax) next
+    ## lowest concentration from each candidate trough up to the peak
+    lowest <- rev(cummin(rev(conc[first_decline:(j - 1)])))
+    for(i in first_decline:(j - 1)) {
+      trough <- conc[i]
+      if(!quant[i] || trough <= 0 || trough > lowest[i - first_decline + 1]) next
+      rise <- conc[j] / trough - 1
+      if(rise > thr$peak_rise && (is.null(best) || rise > best$rise)) {
+        best <- data.frame(
+          trough_time = time[i],
+          trough_conc = trough,
+          peak_time = time[j],
+          peak_conc = conc[j],
+          rise = rise,
+          fraction_of_cmax = conc[j] / cmax
+        )
+      }
     }
   }
   best
@@ -687,7 +730,13 @@ nca_check_secondary_peak <- function(p, prof, ctx, thr) {
     breaks <- sort(unique(prof$doses$.time[prof$doses$.time > p$start & prof$doses$.time < p$end]))
     if(length(breaks) > 0) segment <- findInterval(d$.time, breaks)
   }
+  multiple_segments <- length(unique(segment)) > 1
   peaks <- lapply(split(d, segment), function(x) {
+    ## with several doses in the interval, compare to the Cmax after each dose
+    if(multiple_segments) {
+      if(!any(x$.quant)) return(NULL)
+      cmax <- max(x$.conc[x$.quant])
+    }
     nca_find_secondary_peak(x$.conc, x$.time, cmax, thr, quant = x$.quant)
   })
   peaks <- dplyr::bind_rows(peaks)
@@ -766,15 +815,23 @@ nca_check_partial_auc <- function(ctx, partial_auc, thr) {
       ## no nominal times for this profile: not evaluated
       return(cbind(p, flag = NA, row.names = NULL))
     }
+    ## Bounds on the nominal time scale: when the interval starts at a dose
+    ## that was not given at its nominal time, shift the interval accordingly
+    bounds <- c(p$start, p$end)
+    doses <- ctx$dose_by_key[[nca_key(p, ctx$dose_groups)]]
+    if(!is.null(doses)) {
+      at_start <- which(abs(doses$.time - p$start) < 1e-8)
+      if(length(at_start) > 0) bounds <- bounds + (doses$.nominal[at_start[1]] - p$start)
+    }
     schedule <- schedules[[nca_key(p, schedule_groups)]]
-    schedule <- schedule[schedule >= p$start - 1e-8 & schedule <= p$end + 1e-8]
+    schedule <- schedule[schedule >= bounds[1] - 1e-8 & schedule <= bounds[2] + 1e-8]
     sampled <- group[!group$.excluded & !is.na(group$.conc) & !is.na(group$.nominal), , drop = FALSE]
     missing <- !nca_time_in(schedule, sampled$.nominal)
 
     ## samples at the start and end of the interval
     boundary_missing <- FALSE
     boundary_off_window <- FALSE
-    for(boundary in c(p$start, p$end)) {
+    for(boundary in bounds) {
       at_boundary <- abs(sampled$.nominal - boundary) < 1e-8
       if(!any(at_boundary)) {
         boundary_missing <- TRUE
@@ -851,7 +908,7 @@ nca_check_leave_one_out <- function(ctx, thr, verbose = FALSE) {
   ## Parameters that were part of the original NCA, per profile
   computed <- ctx$result[ctx$result$PPTESTCD %in% params, , drop = FALSE]
   computed_key <- paste(nca_key(computed, groups), computed$start, computed$end, computed$PPTESTCD)
-  orig_intervals <- as.data.frame(ctx$res$data$intervals)
+  orig_intervals <- ctx$intervals
   ## Imputation is either a method for all intervals, or the name of a column
   ## in the intervals with the method for each interval
   impute <- ctx$res$data$impute
@@ -859,7 +916,6 @@ nca_check_leave_one_out <- function(ctx, thr, verbose = FALSE) {
   ## (PKNCA uses the column `impute` when no imputation is specified)
   if(is.null(impute) && "impute" %in% names(orig_intervals)) impute <- "impute"
   has_impute_col <- !is.null(impute) && impute %in% names(orig_intervals)
-  interval_groups <- intersect(groups, names(orig_intervals))
 
   ## Replicates
   reps <- list()
@@ -874,17 +930,15 @@ nca_check_leave_one_out <- function(ctx, thr, verbose = FALSE) {
     if(length(requested) == 0 || length(drop_rows) < thr$loo_min_points) next
     interval <- p[, id_cols, drop = FALSE]
     interval[, params] <- as.list(params %in% requested)
+    interval_row <- nca_interval_row(ctx, p)
     if(has_impute_col) {
-      match_interval <- orig_intervals$start == p$start & orig_intervals$end == p$end
-      if(length(interval_groups) > 0) {
-        match_interval <- match_interval &
-          nca_key(orig_intervals, interval_groups) == nca_key(p, interval_groups)
-      }
-      interval$impute <- c(as.character(orig_intervals[[impute]][match_interval]), NA_character_)[1]
+      interval$impute <- as.character(orig_intervals[[impute]])[interval_row]
     }
     for(drop_row in c(NA, drop_rows)) {
       loo_id <- loo_id + 1
-      reps[[loo_id]] <- data.frame(.loo_id = loo_id, .profile = i, .row = drop_row)
+      reps[[loo_id]] <- data.frame(
+        .loo_id = loo_id, .profile = i, .row = drop_row, .interval_row = interval_row
+      )
       intervals[[loo_id]] <- cbind(interval, .loo_id = loo_id, row.names = NULL)
       rows[[loo_id]] <- prof$group$.row[!prof$group$.row %in% drop_row]
     }
@@ -918,10 +972,9 @@ nca_check_leave_one_out <- function(ctx, thr, verbose = FALSE) {
     col <- cols[[arg]]
     if(length(col) == 1 && col %in% names(conc)) conc_args[[arg]] <- col
   }
-  conc_obj <- do.call(PKNCA::PKNCAconc, conc_args)
 
   ## Dose data
-  dose_obj <- NULL
+  dose_args <- NULL
   if(inherits(ctx$res$data$dose, "PKNCAdose")) {
     dose_cols <- ctx$res$data$dose$columns
     dose_df <- as.data.frame(ctx$res$data$dose$data)
@@ -929,8 +982,6 @@ nca_check_leave_one_out <- function(ctx, thr, verbose = FALSE) {
     rep_groups <- unique(conc[, c(".loo_id", intersect(dose_groups, groups)), drop = FALSE])
     by <- intersect(dose_groups, groups)
     dose_df <- merge(dose_df, rep_groups, by = if(length(by) > 0) by else NULL)
-  }
-  if(inherits(ctx$res$data$dose, "PKNCAdose") && nrow(dose_df) > 0) {
     dose_args <- list(
       data = dose_df,
       formula = stats::as.formula(paste(
@@ -941,11 +992,10 @@ nca_check_leave_one_out <- function(ctx, thr, verbose = FALSE) {
         paste(bt(c(".loo_id", dose_groups)), collapse = "+")
       ))
     )
-    for(arg in c("exclude", "route", "duration")) {
+    for(arg in c("exclude", "route", "duration", "time.nominal")) {
       col <- dose_cols[[arg]]
       if(length(col) == 1 && col %in% names(dose_df)) dose_args[[arg]] <- col
     }
-    dose_obj <- do.call(PKNCA::PKNCAdose, dose_args)
   }
 
   ## Run the NCA with the options of the original run
@@ -953,29 +1003,71 @@ nca_check_leave_one_out <- function(ctx, thr, verbose = FALSE) {
   options <- options[!vapply(options, is.null, logical(1))]
   options$progress <- FALSE
   ## interval columns that PKNCA is asked to keep in the results (stored or
-  ## global option) need to exist, and can only be added to the PKNCAdata object
+  ## global option) need to exist, and can only be added to the PKNCAdata
+  ## object. These can hold interval-specific arguments for the calculations.
   keep_cols <- tryCatch(
     PKNCA::PKNCA.choose.option("keep_interval_cols", options = options),
     error = function(e) NULL
   )
-  data_args <- list(data.conc = conc_obj, intervals = intervals, options = options)
-  if(!is.null(dose_obj)) data_args$data.dose <- dose_obj
-  if(has_impute_col) {
-    data_args$impute <- "impute"
-  } else if(!is.null(impute)) {
-    data_args$impute <- impute
-  }
   undo_expose <- expose_nca_impute_methods()
   on.exit(undo_expose(), add = TRUE)
-  loo_res <- suppressMessages(suppressWarnings({
+  run_batch <- function(ids) {
+    batch_conc <- conc_args
+    batch_conc$data <- conc[conc$.loo_id %in% ids, , drop = FALSE]
+    data_args <- list(
+      data.conc = do.call(PKNCA::PKNCAconc, batch_conc),
+      intervals = intervals[intervals$.loo_id %in% ids, , drop = FALSE],
+      options = options
+    )
+    if(!is.null(dose_args)) {
+      batch_dose <- dose_args
+      batch_dose$data <- dose_args$data[dose_args$data$.loo_id %in% ids, , drop = FALSE]
+      if(nrow(batch_dose$data) > 0) {
+        data_args$data.dose <- do.call(PKNCA::PKNCAdose, batch_dose)
+      }
+    }
+    if(has_impute_col) {
+      data_args$impute <- "impute"
+    } else if(!is.null(impute)) {
+      data_args$impute <- impute
+    }
     loo_data <- do.call(PKNCA::PKNCAdata, data_args)
-    for(col in setdiff(keep_cols, names(loo_data$intervals))) loo_data$intervals[[col]] <- NA
-    PKNCA::pk.nca(loo_data, verbose = FALSE)
-  }))
-  loo <- as.data.frame(loo_res$result)
-  loo <- loo[loo$PPTESTCD %in% params, c(".loo_id", "PPTESTCD", "PPORRES"), drop = FALSE] %>%
-    tidyr::pivot_wider(names_from = "PPTESTCD", values_from = "PPORRES") %>%
-    as.data.frame()
+    for(col in setdiff(keep_cols, names(loo_data$intervals))) {
+      loo_data$intervals[[col]] <- if(col %in% names(orig_intervals)) {
+        interval_row <- reps$.interval_row[match(loo_data$intervals$.loo_id, reps$.loo_id)]
+        orig_intervals[[col]][interval_row]
+      } else {
+        NA
+      }
+    }
+    result <- as.data.frame(PKNCA::pk.nca(loo_data, verbose = FALSE)$result)
+    result[result$PPTESTCD %in% params, c(".loo_id", "PPTESTCD", "PPORRES"), drop = FALSE]
+  }
+  ## All replicates are analyzed in one run. If PKNCA fails (e.g. when the
+  ## NCA cannot be done after removing a point), the run is repeated for each
+  ## profile, and if needed each replicate, so that only the replicates that
+  ## fail are reported as not available.
+  run_safely <- function(ids, level = "all") {
+    out <- tryCatch(
+      suppressMessages(suppressWarnings(run_batch(ids))),
+      error = function(e) NULL
+    )
+    if(!is.null(out) || length(ids) <= 1) return(out)
+    if(level == "all") {
+      by_profile <- split(ids, reps$.profile[match(ids, reps$.loo_id)])
+      dplyr::bind_rows(lapply(by_profile, run_safely, level = "profile"))
+    } else {
+      dplyr::bind_rows(lapply(ids, run_safely, level = "replicate"))
+    }
+  }
+  loo <- as.data.frame(run_safely(reps$.loo_id))
+  if(nrow(loo) == 0) {
+    loo <- data.frame(.loo_id = integer(0))
+  } else {
+    loo <- loo %>%
+      tidyr::pivot_wider(names_from = "PPTESTCD", values_from = "PPORRES") %>%
+      as.data.frame()
+  }
   loo <- merge(reps, loo, by = ".loo_id", all.x = TRUE)
   for(param in setdiff(params, names(loo))) loo[[param]] <- NA_real_
 

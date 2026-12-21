@@ -103,7 +103,7 @@ from the dosing schedule, this is usually only the last interval or none.
 concentration that is more than 20\% above the preceding trough and more
 than 5\% of Cmax, with both the trough and the peak at or above the LLOQ.
 When several doses are given within an NCA interval, each dosing interval
-is evaluated separately.
+is evaluated separately, using the Cmax of that dosing interval.
 \item \code{time_deviation}: flags samples where the actual time differs from the
 nominal time by more than the larger of 10 minutes and 20\% of the nominal
 time after dose. Requires nominal times. Nominal times before 0 are set

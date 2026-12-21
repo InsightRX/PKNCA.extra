@@ -664,3 +664,116 @@ test_that("nominal dose times are used for the time after dose", {
   expect_equal(at_sample$tolerance, 10 / 60)
   expect_true(at_sample$flag)
 })
+
+test_that("a failing leave-one-out replicate does not affect other replicates", {
+  d <- make_check_nca_data(n = 2)
+  nca <- run_check_nca_data(d)
+  expected <- check_nca(nca, checks = "leave_one_out")
+
+  ## PKNCA fails for all runs that include the 3rd replicate of the 2nd subject
+  real_pk_nca <- PKNCA::pk.nca
+  failing_time <- 0.75
+  mockery::stub(nca_check_leave_one_out, "PKNCA::pk.nca", function(data, ...) {
+    conc <- as.data.frame(data$conc$data)
+    n_by_rep <- table(conc$.loo_id[conc$ID == 2 & conc$TIME == failing_time])
+    all_reps <- unique(conc$.loo_id[conc$ID == 2])
+    if(any(!all_reps %in% names(n_by_rep))) stop("cannot do NCA")
+    real_pk_nca(data, ...)
+  })
+  out <- nca_check_leave_one_out(
+    nca_check_context(attr(nca, "PKNCA_object"), NULL, NULL, NULL, nca_check_thresholds()),
+    nca_check_thresholds()
+  )
+  expect_equal(out$flags$flag, c(FALSE, FALSE))
+  failed <- out$details$ID == 2 & out$details$time == failing_time
+  expect_equal(sum(failed), 1)
+  expect_true(is.na(out$details$cmax_change[failed]))
+  expect_equal(out$details$cmax_change[!failed], expected$details$leave_one_out$cmax_change[!failed])
+  expect_equal(out$details$half_life_change[!failed], expected$details$leave_one_out$half_life_change[!failed])
+})
+
+test_that("run_nca() returns the NCA results when the checks fail", {
+  d <- make_check_nca_data(n = 1)
+  mockery::stub(run_nca, "check_nca", function(...) stop("something went wrong"))
+  expect_warning(
+    nca <- suppressMessages(run_nca(d, dictionary = dict_check_nca, checks = TRUE)),
+    "could not be performed"
+  )
+  expect_equal(nrow(nca), 1)
+  expect_null(attr(nca, "checks"))
+})
+
+test_that("secondary peaks: rebound after a BLQ trough and Cmax per dosing interval", {
+  thr <- nca_check_thresholds()
+  ## the rise from the BLQ at t=2 is not flagged, the later rebound is
+  out <- nca_find_secondary_peak(c(10, 0, 4, 3, 4.5), 1:5, 10, thr, quant = c(TRUE, FALSE, TRUE, TRUE, TRUE))
+  expect_equal(out$trough_time, 4)
+  expect_equal(out$peak_time, 5)
+  expect_equal(out$rise, 0.5)
+
+  ## second dose at t=10: rise from 2 to 3 is small relative to the Cmax of
+  ## the first dose, but not relative to the Cmax after the second dose
+  points <- data.frame(
+    .time = c(0, 1, 2, 4, 10, 11, 12, 14),
+    .conc = c(0, 100, 50, 20, 5, 8, 2, 3),
+    .quant = c(FALSE, rep(TRUE, 7))
+  )
+  p <- data.frame(start = 0, end = Inf)
+  prof <- list(points = points, doses = data.frame(.time = c(0, 10)), w = list(cmax = 100))
+  out <- nca_check_secondary_peak(p, prof, ctx = NULL, thr = thr)
+  expect_true(out$flag)
+  expect_equal(out$details$peak_time, 14)
+  ## as a single dosing interval, only the rise to 8 is above 5% of Cmax
+  prof$doses <- data.frame(.time = 0)
+  expect_equal(nca_check_secondary_peak(p, prof, ctx = NULL, thr = thr)$details$peak_time, 11)
+})
+
+test_that("Tmax in lambda-z handles an imputed Tmax", {
+  p <- data.frame(start = 0, end = Inf)
+  points <- data.frame(.time = c(1, 2, 4), .conc = c(5, 3, 1), .incl_hl = FALSE, .excl_hl = FALSE)
+  prof <- list(points = points, w = list(tmax = 0, lambda.z.time.first = 0))
+  ctx <- list(options = list())
+  expect_true(nca_check_tmax_in_lambda_z(p, prof, ctx, nca_check_thresholds())$flag)
+  prof$w$lambda.z.time.first <- 1
+  expect_false(nca_check_tmax_in_lambda_z(p, prof, ctx, nca_check_thresholds())$flag)
+})
+
+test_that("interval-specific settings override the options of the analysis", {
+  ctx <- list(
+    groups = "id",
+    options = list(min.hl.points = 3, first.tmax = TRUE),
+    intervals = data.frame(id = c(1, 2), start = 0, end = Inf, min.hl.points = c(8, NA))
+  )
+  expect_equal(nca_profile_options(ctx, data.frame(id = 1, start = 0, end = Inf))$min.hl.points, 8)
+  expect_equal(nca_profile_options(ctx, data.frame(id = 2, start = 0, end = Inf))$min.hl.points, 3)
+  expect_equal(nca_profile_options(ctx, data.frame(id = 3, start = 0, end = Inf))$min.hl.points, 3)
+  expect_true(is.na(nca_interval_row(ctx, data.frame(id = 1, start = 0, end = 24))))
+})
+
+test_that("partial AUC boundaries follow a dose that was not given at its nominal time", {
+  d <- make_check_nca_data(n = 2)
+  ## dose and all samples 3 minutes late
+  d$TIME <- d$TIME + 0.05
+  nca <- suppressWarnings(run_check_nca_data(d))
+  chk <- check_nca(nca, checks = "partial_auc", partial_auc = data.frame(start = 0.05, end = 12.05))
+  expect_equal(chk$details$partial_auc$boundary_missing, c(FALSE, FALSE))
+  expect_equal(chk$details$partial_auc$n_scheduled, c(12, 12))
+  expect_equal(chk$details$partial_auc$flag, c(FALSE, FALSE))
+})
+
+test_that("an inferred dose is planned at time 0", {
+  ## dose amount as column on the PK rows, sampling starts at 2 h
+  d <- make_check_nca_data(n = 1)
+  d <- d[d$EVID == 0 & d$TIME >= 2, c("ID", "TIME", "NTIME", "DV")]
+  d$DOSE <- 100
+  d$TIME[d$NTIME == 3] <- 3.3
+  nca <- suppressMessages(run_nca(
+    d,
+    dictionary = list(subject_id = "ID", time = "TIME", conc = "DV", dose = "DOSE", time_nominal = "NTIME")
+  ))
+  dev <- check_nca(nca, checks = "time_deviation")$details$time_deviation
+  at_sample <- dev[dev$nominal_time == 3, ]
+  expect_equal(at_sample$nominal_time_after_dose, 3)
+  expect_equal(at_sample$tolerance, 0.6)
+  expect_false(at_sample$flag)
+})

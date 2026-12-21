@@ -442,6 +442,10 @@ run_nca <- function(
           dplyr::mutate(
             !!dictionary$time := 0
           )
+        ## the inferred dose is also planned at time 0
+        if(!is.null(dictionary$time_nominal) && dictionary$time_nominal %in% names(dose_data)) {
+          dose_data[[dictionary$time_nominal]] <- 0
+        }
       } else { # approach 4, only PK data
         nca_approach <- 4
         pk_data <- data
@@ -1001,7 +1005,17 @@ run_nca <- function(
     if(!is.null(dictionary$lloq) && dictionary$lloq %in% names(pk_data)) {
       check_args$lloq <- dictionary$lloq
     }
-    attr(nca_output, "checks") <- do.call(check_nca, check_args)
+    ## a failing check should not prevent the NCA results from being returned
+    attr(nca_output, "checks") <- tryCatch(
+      do.call(check_nca, check_args),
+      error = function(e) {
+        cli::cli_warn(c(
+          "Checks on the NCA results could not be performed.",
+          "x" = conditionMessage(e)
+        ))
+        NULL
+      }
+    )
   }
   
   time_end <- Sys.time()
