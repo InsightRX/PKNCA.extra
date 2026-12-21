@@ -17,8 +17,10 @@ check_nca(
 )
 }
 \arguments{
-\item{nca}{output from \code{run_nca()}, or a \code{PKNCAresults} object. Results of
-a sparse NCA are not supported.}
+\item{nca}{output from \code{run_nca()}, or a \code{PKNCAresults} object. Not
+supported are results of a sparse NCA, multiple intervals with the same
+start and end for a group, and grouping variables that are only present in
+the dose data.}
 
 \item{checks}{character vector with the checks to perform, by default all
 of them. See the \emph{Checks} section.}

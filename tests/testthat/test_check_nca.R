@@ -534,3 +534,88 @@ test_that("run_nca() keeps the position of the verbose argument", {
   expect_true(which(args == "checks") > which(args == "..."))
   expect_true(which(args == "verbose") < which(args == "..."))
 })
+
+test_that("lambda-z windows use the BLQ rules of the analysis", {
+  ## BLQ at the end is replaced by a positive value, and part of the fit
+  t <- c(0, 1, 2, 4, 8, 12, 16, 24)
+  d <- data.frame(id = 1, t = t, conc = c(0, 10, 8, 5.4, 2.4, 1.1, 0.5, 0))
+  data_obj <- PKNCA::PKNCAdata(
+    PKNCA::PKNCAconc(d, conc ~ t | id),
+    intervals = data.frame(start = 0, end = Inf, cmax = TRUE, half.life = TRUE),
+    options = list(conc.blq = list(first = "keep", middle = "drop", last = 0.1))
+  )
+  res <- suppressMessages(PKNCA::pk.nca(data_obj))
+  chk <- check_nca(res, checks = "lambda_z_ambiguity")
+  fits <- chk$details$lambda_z_ambiguity
+  expect_equal(sum(fits$selected), 1)
+  ## 6 points after Tmax, including the replaced BLQ at 24 h
+  expect_equal(max(fits$n_points), 6)
+  expect_equal(nca_observed_tmax(data.frame(.time = 1:3, .conc = c(2, 2, 1)), 0, list(first.tmax = FALSE)), 2)
+  expect_equal(nca_observed_tmax(data.frame(.time = 1:3, .conc = c(2, 2, 1)), 0, list(first.tmax = TRUE)), 1)
+})
+
+test_that("leave-one-out handles subjects without doses and interval columns", {
+  t <- c(0, 1, 2, 4, 8, 12, 24)
+  d <- rbind(
+    data.frame(id = 1, t = t[1:4], conc = c(0, 10, 8, 5)),
+    data.frame(id = 2, t = t, conc = c(0, 9, 8, 5, 2.4, 1.1, 0.3))
+  )
+  conc_obj <- PKNCA::PKNCAconc(d, conc ~ t | id)
+  dose_obj <- PKNCA::PKNCAdose(data.frame(id = 1, t = 0, dose = 100), dose ~ t | id)
+  intervals <- data.frame(
+    start = 0, end = Inf, cmax = TRUE, auclast = TRUE, impute = "start_conc0"
+  )
+  data_obj <- PKNCA::PKNCAdata(conc_obj, dose_obj, intervals = intervals, impute = "impute")
+  data_obj$intervals$label <- "full"
+  res <- suppressMessages(suppressWarnings(PKNCA::pk.nca(data_obj)))
+  ## only the subject without a dose has enough points; interval columns to
+  ## keep are set globally, not stored with the analysis
+  res$data$options$keep_interval_cols <- NULL
+  withr::defer(restore_pknca_options(PKNCA::PKNCA.options(default = TRUE)))
+  PKNCA::PKNCA.options(keep_interval_cols = "label")
+  chk <- check_nca(res, checks = "leave_one_out")
+  expect_equal(chk$summary$leave_one_out, c(NA, FALSE))
+  expect_equal(nrow(chk$details$leave_one_out), 6)
+})
+
+test_that("partial AUC check uses the Tmax of the analysis and needs nominal times", {
+  d <- make_check_nca_data(n = 3)
+  pk <- d$EVID == 0
+  ## subject 1: tied peak at 1 and 2 h, sample after the second peak missing
+  d$DV[d$ID == 1 & pk & d$NTIME == 2] <- d$DV[d$ID == 1 & pk & d$NTIME == 1]
+  d$DV[d$ID == 1 & pk & d$NTIME == 1.5] <- 3
+  d <- d[!(d$ID == 1 & d$EVID == 0 & d$NTIME == 3), ]
+  ## subject 3: no nominal times
+  d$NTIME[d$ID == 3] <- NA
+  pk_data <- d[d$EVID == 0, ]
+  run_pknca <- function(first_tmax) {
+    data_obj <- PKNCA::PKNCAdata(
+      PKNCA::PKNCAconc(pk_data, DV ~ TIME | ID, time.nominal = "NTIME"),
+      intervals = data.frame(start = 0, end = 12, cmax = TRUE, tmax = TRUE),
+      options = list(first.tmax = first_tmax)
+    )
+    suppressMessages(PKNCA::pk.nca(data_obj))
+  }
+  chk <- check_nca(run_pknca(FALSE), checks = "partial_auc")
+  out <- chk$details$partial_auc
+  expect_equal(out$tmax_adjacent_missing, c(TRUE, FALSE, NA))
+  expect_equal(chk$summary$partial_auc, c(TRUE, FALSE, NA))
+  ## with the first of the tied peaks as Tmax, the neighbours are present
+  chk_first <- check_nca(run_pknca(TRUE), checks = "partial_auc")
+  expect_false(chk_first$details$partial_auc$tmax_adjacent_missing[1])
+})
+
+test_that("check_nca() rejects profiles it cannot identify", {
+  t <- c(0, 1, 2, 4, 8, 12, 24)
+  d <- data.frame(id = 1, flag = "a", t = t, conc = c(0, 10, 8, 5, 2.4, 1.1, 0.3))
+  intervals <- data.frame(start = 0, end = Inf, cmax = TRUE)
+  res <- suppressMessages(PKNCA::pk.nca(
+    PKNCA::PKNCAdata(PKNCA::PKNCAconc(d, conc ~ t | flag + id), intervals = intervals)
+  ))
+  expect_error(check_nca(res), "rename")
+  ## two intervals with the same start and end
+  res <- suppressMessages(PKNCA::pk.nca(
+    PKNCA::PKNCAdata(PKNCA::PKNCAconc(d, conc ~ t | id), intervals = rbind(intervals, intervals))
+  ))
+  expect_error(check_nca(res), "not uniquely identified")
+})
