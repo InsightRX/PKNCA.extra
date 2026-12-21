@@ -18,7 +18,7 @@
 #' - `leave_one_out`: each quantifiable point in a profile is dropped in turn
 #'   and the NCA is repeated. A profile is flagged when dropping a single
 #'   point changes Cmax or AUClast by more than 15%, or half-life or AUCinf
-#'   by more than 20%. Profiles with fewer than 6 quantifiable points are
+#'   (observed or predicted) by more than 20%. Profiles with fewer than 6 quantifiable points are
 #'   skipped. Only parameters that were part of the original NCA for the
 #'   interval are compared.
 #' - `partial_auc`: for NCA intervals with a finite end (or the intervals in
@@ -51,7 +51,8 @@
 #' analysis there, so the re-run uses the same settings as the original
 #' analysis, regardless of the currently active `PKNCA::PKNCA.options()`.
 #'
-#' @param nca output from `run_nca()`, or a `PKNCAresults` object.
+#' @param nca output from `run_nca()`, or a `PKNCAresults` object. Results of
+#' a sparse NCA are not supported.
 #' @param checks character vector with the checks to perform, by default all
 #' of them. See the *Checks* section.
 #' @param nominal_time name of the column in the concentration data with the
@@ -119,6 +120,9 @@ check_nca <- function(
   if(!is.null(partial_auc) &&
      (!inherits(partial_auc, "data.frame") || !all(c("start", "end") %in% names(partial_auc)))) {
     cli::cli_abort("`partial_auc` should be a data.frame with columns `start` and `end`.")
+  }
+  if("data_sparse" %in% names(res$data$conc)) {
+    cli::cli_abort("`check_nca()` does not support sparse NCA results.")
   }
   thresholds <- nca_check_thresholds(thresholds)
   ctx <- nca_check_context(res, nominal_time, lloq, time_unit, thresholds)
@@ -276,7 +280,9 @@ nca_check_context <- function(res, nominal_time, lloq, time_unit, thresholds) {
   conc_obj <- res$data$conc
   cols <- conc_obj$columns
   conc <- as.data.frame(conc_obj$data)
-  groups <- cols$groups$group_vars
+  ## all grouping columns, including the analyte (`conc ~ time | subject / analyte`)
+  analyte <- cols$groups$group_analyte
+  groups <- unique(c(cols$groups$group_vars, analyte))
 
   if(is.null(nominal_time) && length(cols$time.nominal) == 1) {
     nominal_time <- cols$time.nominal
@@ -286,7 +292,9 @@ nca_check_context <- function(res, nominal_time, lloq, time_unit, thresholds) {
     cli::cli_abort("`nominal_time` should be the name of a column in the concentration data.")
   }
 
-  ## Points, with standardized column names
+  ## Points, with standardized column names. PKNCA treats both `NA` and an
+  ## empty string in the exclude column as not excluded.
+  is_excluded <- function(x) !is.na(x) & !(as.character(x) %in% "")
   flag_col <- function(col) {
     if(length(col) == 1 && col %in% names(conc)) conc[[col]] %in% TRUE else rep(FALSE, nrow(conc))
   }
@@ -295,7 +303,7 @@ nca_check_context <- function(res, nominal_time, lloq, time_unit, thresholds) {
   pts$.time <- as.numeric(conc[[cols$time]])
   pts$.conc <- as.numeric(conc[[cols$concentration]])
   pts$.excluded <- if(length(cols$exclude) == 1 && cols$exclude %in% names(conc)) {
-    !is.na(conc[[cols$exclude]])
+    is_excluded(conc[[cols$exclude]])
   } else {
     FALSE
   }
@@ -332,7 +340,7 @@ nca_check_context <- function(res, nominal_time, lloq, time_unit, thresholds) {
       }
       dose$.duration <- ifelse(is.na(duration), 0, duration)
       dose_excluded <- if(length(dose_cols$exclude) == 1 && dose_cols$exclude %in% names(dose_df)) {
-        !is.na(dose_df[[dose_cols$exclude]])
+        is_excluded(dose_df[[dose_cols$exclude]])
       } else {
         rep(FALSE, nrow(dose_df))
       }
@@ -357,6 +365,17 @@ nca_check_context <- function(res, nominal_time, lloq, time_unit, thresholds) {
     unit <- result$PPORRESU[result$PPTESTCD %in% c("tmax", "tlast", "half.life")]
     unit <- unique(unit[!is.na(unit)])
     if(length(unit) > 0) time_unit <- unit[1]
+  }
+  ## no time parameter in the results: use the units stored with the data
+  units_table <- res$data$units
+  if(is.null(time_unit) && is.data.frame(units_table) &&
+     all(c("PPTESTCD", "PPORRESU") %in% names(units_table))) {
+    unit <- units_table$PPORRESU[units_table$PPTESTCD %in% "tmax"]
+    unit <- unique(unit[!is.na(unit)])
+    if(length(unit) > 0) time_unit <- unit[1]
+  }
+  if(is.null(time_unit) && length(conc_obj$units$timeu) == 1) {
+    time_unit <- as.character(conc_obj$units$timeu)
   }
   minutes_per_unit <- 60
   if(!is.null(time_unit)) {
@@ -401,6 +420,7 @@ nca_check_context <- function(res, nominal_time, lloq, time_unit, thresholds) {
     options = res$data$options,
     groups = groups,
     subject = cols$subject,
+    analyte = analyte,
     cols = cols,
     conc = conc,
     pts = pts,
@@ -538,13 +558,22 @@ nca_check_lambda_z_ambiguity <- function(p, prof, ctx, thr) {
 
 #' @noRd
 nca_check_tmax_in_lambda_z <- function(p, prof, ctx, thr) {
+  d <- prof$points
   tmax <- nca_w(prof$w, "tmax")
   time_first <- nca_w(prof$w, "lambda.z.time.first")
-  if(is.na(tmax) && !is.na(time_first)) tmax <- nca_observed_tmax(prof$points, p$start)
+  if(is.na(tmax) && !is.na(time_first)) tmax <- nca_observed_tmax(d, p$start)
   if(is.na(tmax) || is.na(time_first)) {
     return(list(flag = NA, details = NULL))
   }
-  flag <- time_first <= tmax + 1e-8
+  ## Points used in the fit: the manually selected points if there are any,
+  ## otherwise all eligible points from the first point of the fit
+  time_rel <- d$.time - p$start
+  used <- if(any(d$.incl_hl)) {
+    d$.incl_hl
+  } else {
+    !is.na(d$.conc) & d$.conc > 0 & !d$.excl_hl & time_rel >= time_first - 1e-8
+  }
+  flag <- any(used & abs(time_rel - tmax) < 1e-8)
   list(
     flag = flag,
     details = data.frame(
@@ -557,39 +586,46 @@ nca_check_tmax_in_lambda_z <- function(p, prof, ctx, thr) {
 
 ## Check: secondary peaks ------------------------------------------------------
 
-#' Find a secondary peak in a series of quantifiable concentrations
+#' Find a secondary peak in a series of concentrations
+#'
+#' The trough is the lowest concentration since the first decline. Both the
+#' trough and the peak need to be quantifiable.
 #' @noRd
-nca_find_secondary_peak <- function(conc, time, cmax, thr) {
+nca_find_secondary_peak <- function(conc, time, cmax, thr, quant = rep(TRUE, length(conc))) {
   n <- length(conc)
   if(n < 3) return(NULL)
   first_decline <- which(diff(conc) < 0)[1] + 1
   if(is.na(first_decline) || first_decline >= n) return(NULL)
-  idx_trough <- first_decline:(n - 1)
-  idx_peak <- idx_trough + 1
-  trough <- cummin(conc[idx_trough])
-  rise <- conc[idx_peak] / trough - 1
-  hit <- rise > thr$peak_rise & conc[idx_peak] > thr$peak_cmax_fraction * cmax
-  if(!any(hit)) return(NULL)
-  best <- which(hit)[which.max(rise[hit])]
-  trough_idx <- idx_trough[which(conc[idx_trough[1]:idx_trough[best]] == trough[best])[1]]
-  data.frame(
-    trough_time = time[trough_idx],
-    trough_conc = trough[best],
-    peak_time = time[idx_peak[best]],
-    peak_conc = conc[idx_peak[best]],
-    rise = rise[best],
-    fraction_of_cmax = conc[idx_peak[best]] / cmax
-  )
+  best <- NULL
+  trough_idx <- first_decline
+  for(j in (first_decline + 1):n) {
+    if(conc[j - 1] < conc[trough_idx]) trough_idx <- j - 1
+    trough <- conc[trough_idx]
+    if(!quant[trough_idx] || !quant[j] || trough <= 0) next
+    rise <- conc[j] / trough - 1
+    if(rise > thr$peak_rise && conc[j] > thr$peak_cmax_fraction * cmax &&
+       (is.null(best) || rise > best$rise)) {
+      best <- data.frame(
+        trough_time = time[trough_idx],
+        trough_conc = trough,
+        peak_time = time[j],
+        peak_conc = conc[j],
+        rise = rise,
+        fraction_of_cmax = conc[j] / cmax
+      )
+    }
+  }
+  best
 }
 
 #' @noRd
 nca_check_secondary_peak <- function(p, prof, ctx, thr) {
-  d <- prof$points[prof$points$.quant, , drop = FALSE]
-  if(nrow(d) == 0) {
+  d <- prof$points[!is.na(prof$points$.conc), , drop = FALSE]
+  if(!any(d$.quant)) {
     return(list(flag = NA, details = NULL))
   }
   cmax <- nca_w(prof$w, "cmax")
-  if(is.na(cmax)) cmax <- max(d$.conc)
+  if(is.na(cmax)) cmax <- max(d$.conc[d$.quant])
   ## Evaluate each dosing interval separately
   segment <- rep(0, nrow(d))
   if(!is.null(prof$doses)) {
@@ -597,7 +633,7 @@ nca_check_secondary_peak <- function(p, prof, ctx, thr) {
     if(length(breaks) > 0) segment <- findInterval(d$.time, breaks)
   }
   peaks <- lapply(split(d, segment), function(x) {
-    nca_find_secondary_peak(x$.conc, x$.time, cmax, thr)
+    nca_find_secondary_peak(x$.conc, x$.time, cmax, thr, quant = x$.quant)
   })
   peaks <- dplyr::bind_rows(peaks)
   if(nrow(peaks) == 0) {
@@ -614,7 +650,10 @@ nca_check_time_deviation <- function(p, prof, ctx, thr) {
   if(is.null(ctx$nominal_time)) {
     return(list(flag = NA, details = NULL))
   }
-  flag <- prof$points$.tflag
+  ## samples taken or scheduled in the interval
+  g <- prof$group[!prof$group$.excluded, , drop = FALSE]
+  in_interval <- function(x) !is.na(x) & x >= p$start & x <= p$end
+  flag <- g$.tflag[in_interval(g$.time) | in_interval(g$.nominal)]
   if(length(flag) == 0 || all(is.na(flag))) {
     return(list(flag = NA, details = NULL))
   }
@@ -735,12 +774,13 @@ nca_check_partial_auc <- function(ctx, partial_auc, thr) {
 nca_check_leave_one_out <- function(ctx, thr, verbose = FALSE) {
   groups <- ctx$groups
   id_cols <- c(groups, "start", "end")
-  params <- c("cmax", "auclast", "half.life", "aucinf.obs")
+  params <- c("cmax", "auclast", "half.life", "aucinf.obs", "aucinf.pred")
   thr_params <- c(
     cmax = thr$loo_cmax,
     auclast = thr$loo_auclast,
     half.life = thr$loo_half_life,
-    aucinf.obs = thr$loo_aucinf
+    aucinf.obs = thr$loo_aucinf,
+    aucinf.pred = thr$loo_aucinf
   )
   profiles <- ctx$profiles
   flags <- cbind(profiles[, id_cols, drop = FALSE], flag = NA)
@@ -799,7 +839,11 @@ nca_check_leave_one_out <- function(ctx, thr, verbose = FALSE) {
     data = conc,
     formula = stats::as.formula(paste(
       bt(cols$concentration), "~", bt(cols$time), "|",
-      paste(bt(c(".loo_id", setdiff(groups, cols$subject), cols$subject)), collapse = "+")
+      paste(
+        bt(c(".loo_id", setdiff(groups, c(cols$subject, ctx$analyte)), cols$subject)),
+        collapse = "+"
+      ),
+      if(length(ctx$analyte) > 0) paste("/", paste(bt(ctx$analyte), collapse = "+"))
     ))
   )
   for(arg in c("exclude", "exclude_half.life", "include_half.life", "duration", "volume", "time.nominal")) {
@@ -838,6 +882,8 @@ nca_check_leave_one_out <- function(ctx, thr, verbose = FALSE) {
   options <- ctx$options
   options <- options[!vapply(options, is.null, logical(1))]
   options$progress <- FALSE
+  ## interval columns to keep in the results are not needed (and not available)
+  options$keep_interval_cols <- NULL
   data_args <- list(data.conc = conc_obj, intervals = intervals, options = options)
   if(!is.null(dose_obj)) data_args$data.dose <- dose_obj
   if(has_impute_col) {
@@ -870,14 +916,18 @@ nca_check_leave_one_out <- function(ctx, thr, verbose = FALSE) {
     row.names = NULL
   )
   flag <- rep(FALSE, nrow(loo))
+  evaluated <- rep(FALSE, nrow(loo))
   for(param in params) {
     ref <- loo[[paste0(param, ".ref")]]
     change <- ifelse(!is.na(ref) & ref != 0, loo[[param]] / ref - 1, NA_real_)
     details[[paste0(gsub(".", "_", param, fixed = TRUE), "_change")]] <- change
     flag <- flag | (abs(change) > thr_params[[param]]) %in% TRUE
+    evaluated <- evaluated | !is.na(change)
   }
   details$flag <- flag
+  ## profiles without any valid comparison stay `NA` (not evaluated)
   flagged <- tapply(flag, loo$.profile, any)
+  flagged[!tapply(evaluated, loo$.profile, any)] <- NA
   flags$flag[as.integer(names(flagged))] <- as.logical(flagged)
   list(flags = flags, details = details)
 }

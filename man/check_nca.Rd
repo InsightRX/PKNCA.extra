@@ -17,7 +17,8 @@ check_nca(
 )
 }
 \arguments{
-\item{nca}{output from \code{run_nca()}, or a \code{PKNCAresults} object.}
+\item{nca}{output from \code{run_nca()}, or a \code{PKNCAresults} object. Results of
+a sparse NCA are not supported.}
 
 \item{checks}{character vector with the checks to perform, by default all
 of them. See the \emph{Checks} section.}
@@ -80,7 +81,7 @@ is compared to the automatic tail windows.
 \item \code{leave_one_out}: each quantifiable point in a profile is dropped in turn
 and the NCA is repeated. A profile is flagged when dropping a single
 point changes Cmax or AUClast by more than 15\%, or half-life or AUCinf
-by more than 20\%. Profiles with fewer than 6 quantifiable points are
+(observed or predicted) by more than 20\%. Profiles with fewer than 6 quantifiable points are
 skipped. Only parameters that were part of the original NCA for the
 interval are compared.
 \item \code{partial_auc}: for NCA intervals with a finite end (or the intervals in

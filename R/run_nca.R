@@ -169,6 +169,8 @@
 #' @param no_dots if `TRUE` (default) will replace any dots in parameter names
 #' (e.g. `aucinf.obs`) with underscores (`aucinf_obs`).
 #' @param format output as table in wide or long format.
+#' @param verbose verbose output?
+#' @param ... parameters passed to `PKNCA::pk.nca()`` function.
 #' @param checks perform quality checks on the NCA results? Either `FALSE`
 #' (default), `TRUE` to perform all checks, or a character vector with the
 #' names of the checks to perform. The output from `check_nca()` is attached
@@ -176,9 +178,7 @@
 #' sampling times require `time_nominal` to be specified in `dictionary`. Note
 #' that the leave-one-out check re-runs the NCA with each data point removed
 #' in turn, which takes roughly the time of the NCA itself multiplied by the
-#' number of data points per profile.
-#' @param verbose verbose output?
-#' @param ... parameters passed to `PKNCA::pk.nca()`` function.
+#' number of data points per profile. Needs to be specified by name.
 #'
 #' @section Imputation:
 #'
@@ -333,9 +333,9 @@ run_nca <- function(
   no_dots = TRUE,
   path = NULL,
   check_grouping = FALSE,
-  checks = FALSE,
   verbose = FALSE,
-  ...
+  ...,
+  checks = FALSE
 ) {
 
   ## arguments

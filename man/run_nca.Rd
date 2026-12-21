@@ -28,9 +28,9 @@ run_nca(
   no_dots = TRUE,
   path = NULL,
   check_grouping = FALSE,
-  checks = FALSE,
   verbose = FALSE,
-  ...
+  ...,
+  checks = FALSE
 )
 }
 \arguments{
@@ -199,6 +199,10 @@ likely to be correct for NCA, and is not creating groups that are too small
 for NCA to be able to calculate half-life and other parameters.
 See \code{check_nca_grouping()} for details.}
 
+\item{verbose}{verbose output?}
+
+\item{...}{parameters passed to `PKNCA::pk.nca()`` function.}
+
 \item{checks}{perform quality checks on the NCA results? Either \code{FALSE}
 (default), \code{TRUE} to perform all checks, or a character vector with the
 names of the checks to perform. The output from \code{check_nca()} is attached
@@ -206,11 +210,7 @@ to the results as attribute \code{checks}. Checks that compare actual to nominal
 sampling times require \code{time_nominal} to be specified in \code{dictionary}. Note
 that the leave-one-out check re-runs the NCA with each data point removed
 in turn, which takes roughly the time of the NCA itself multiplied by the
-number of data points per profile.}
-
-\item{verbose}{verbose output?}
-
-\item{...}{parameters passed to `PKNCA::pk.nca()`` function.}
+number of data points per profile. Needs to be specified by name.}
 }
 \description{
 This function runs an NCA on a pre-parsed dataset. The NCA will be performed

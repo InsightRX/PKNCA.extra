@@ -201,6 +201,9 @@ test_that("nca_find_secondary_peak() applies the rule after the first decline", 
   expect_equal(out$rise, 0.25)
   ## rise of 25% over trough, but below 5% of Cmax
   expect_null(nca_find_secondary_peak(c(5, 100, 4, 5, 3, 2), t, 100, thr))
+  ## a trough below the LLOQ is not replaced by an earlier, quantifiable one
+  expect_null(nca_find_secondary_peak(c(10, 4, 0.5, 6), 1:4, 10, thr, quant = c(TRUE, TRUE, FALSE, TRUE)))
+  expect_equal(nca_find_secondary_peak(c(10, 4, 0.5, 6), 1:4, 10, thr)$trough_time, 3)
   ## the trough is the lowest concentration since the first decline
   out <- nca_find_secondary_peak(c(10, 4, 4.5, 5.2, 3, 2), t, 10, thr)
   expect_equal(out$trough_time, 2)
@@ -296,16 +299,31 @@ test_that("compromised partial AUCs are flagged", {
 
 test_that("Tmax in lambda-z is flagged", {
   p <- data.frame(start = 0, end = Inf)
-  points <- data.frame(.time = c(0, 1, 2, 4), .conc = c(0, 5, 3, 1))
+  points <- data.frame(
+    .time = c(0, 1, 2, 4, 8),
+    .conc = c(0, 3, 5, 3, 1),
+    .incl_hl = FALSE,
+    .excl_hl = FALSE
+  )
   thr <- nca_check_thresholds()
-  flag_for <- function(tmax, time_first) {
+  flag_for <- function(tmax, time_first, points) {
     prof <- list(points = points, w = list(tmax = tmax, lambda.z.time.first = time_first))
     nca_check_tmax_in_lambda_z(p, prof, ctx = NULL, thr = thr)$flag
   }
-  expect_true(flag_for(1, 1))
-  expect_true(flag_for(2, 1))
-  expect_false(flag_for(1, 2))
-  expect_true(is.na(flag_for(1, NA)))
+  expect_true(flag_for(2, 2, points))
+  expect_true(flag_for(2, 1, points))
+  expect_false(flag_for(2, 4, points))
+  expect_true(is.na(flag_for(2, NA, points)))
+  ## Tmax excluded from the lambda-z fit
+  excluded <- points
+  excluded$.excl_hl[3] <- TRUE
+  expect_false(flag_for(2, 1, excluded))
+  ## manually selected points before and after Tmax, but not Tmax itself
+  manual <- points
+  manual$.incl_hl[c(2, 4, 5)] <- TRUE
+  expect_false(flag_for(2, 1, manual))
+  manual$.incl_hl[3] <- TRUE
+  expect_true(flag_for(2, 1, manual))
 
   ## end-to-end: manually include the Tmax point in the lambda-z fit
   d <- make_check_nca_data(n = 2)
@@ -444,4 +462,75 @@ test_that("check_nca() reports times on the scale of the data for later interval
   expect_equal(as.numeric(tapply(fits$selected, fits$start, sum)), c(1, 1))
   expect_true(all(fits$time_first[fits$start == 24] > 25))
   expect_true(all(fits$time_first[fits$start == 0] < 24))
+})
+
+test_that("time deviations are attributed to the interval of the nominal time", {
+  d <- make_check_nca_data(n = 2)
+  d$TIME[d$ID == 1 & d$EVID == 0 & d$NTIME == 12] <- 15
+  nca <- run_check_nca_data(d, intervals = data.frame(start = 0, end = 12))
+  chk <- check_nca(nca, checks = "time_deviation")
+  expect_equal(chk$summary$time_deviation, c(TRUE, FALSE))
+})
+
+test_that("leave-one-out is not evaluated when nothing can be compared", {
+  d <- make_check_nca_data(n = 1)
+  nca <- run_check_nca_data(d)
+  res <- attr(nca, "PKNCA_object")
+  ## pretend only half-life was calculated, and make it impossible to estimate
+  res$result <- res$result[res$result$PPTESTCD == "half_life", ]
+  res$data$options$min.hl.points <- 50
+  chk <- suppressWarnings(check_nca(res, checks = "leave_one_out"))
+  expect_true(is.na(chk$summary$leave_one_out))
+})
+
+test_that("check_nca() handles PKNCA results created directly", {
+  t <- c(0, 1, 2, 4, 8, 12, 24)
+  d <- rbind(
+    data.frame(id = 1, analyte = "A", t = t, conc = c(0, 10, 8, 5, 2.5, 1.2, 0.3)),
+    data.frame(id = 1, analyte = "B", t = t, conc = c(0, 5, 6, 4, 2, 1, 0.25)),
+    data.frame(id = 2, analyte = "A", t = t, conc = c(0, 9, 8, 5, 2.4, 1.1, 0.3)),
+    data.frame(id = 2, analyte = "B", t = t, conc = c(0, 4, 6, 4, 2, 2.6, 0.25))
+  )
+  d$t[d$id == 2 & d$analyte == "A" & d$t == 12] <- 12.15  # 9 min late
+  d$nominal <- round(d$t)
+  d$excl <- ""  # PKNCA treats an empty string as not excluded
+  conc_obj <- PKNCA::PKNCAconc(
+    d, conc ~ t | id / analyte,
+    exclude = "excl", timeu = "min", concu = "ng/mL"
+  )
+  data_obj <- PKNCA::PKNCAdata(
+    conc_obj,
+    intervals = data.frame(start = 0, end = Inf, cmax = TRUE, auclast = TRUE, half.life = TRUE),
+    options = list(keep_interval_cols = "label")
+  )
+  data_obj$intervals$label <- "full"
+  res <- suppressMessages(PKNCA::pk.nca(data_obj))
+  chk <- check_nca(res, nominal_time = "nominal")
+
+  ## analytes are kept as separate profiles
+  expect_equal(chk$summary$id, c(1, 1, 2, 2))
+  expect_equal(chk$summary$analyte, c("A", "B", "A", "B"))
+  expect_equal(chk$summary$secondary_peak, c(FALSE, FALSE, FALSE, TRUE))
+  expect_false(anyNA(chk$summary$leave_one_out))
+  expect_equal(nrow(chk$details$leave_one_out), sum(d$conc > 0))
+  ## time unit from the units stored with the data: 9 min is within 10 min
+  expect_equal(min(chk$details$time_deviation$tolerance), 10)
+  expect_false(any(chk$summary$time_deviation))
+
+  ## without a time parameter in the results
+  data_cmax <- PKNCA::PKNCAdata(conc_obj, intervals = data.frame(start = 0, end = Inf, cmax = TRUE))
+  res_cmax <- suppressMessages(PKNCA::pk.nca(data_cmax))
+  chk_cmax <- check_nca(res_cmax, checks = "time_deviation", nominal_time = "nominal")
+  expect_equal(min(chk_cmax$details$time_deviation$tolerance), 10)
+
+  ## sparse NCA is not supported
+  sparse_obj <- PKNCA::PKNCAconc(d[d$analyte == "A", ], conc ~ t | id, sparse = TRUE)
+  res$data$conc <- sparse_obj
+  expect_error(check_nca(res), "sparse")
+})
+
+test_that("run_nca() keeps the position of the verbose argument", {
+  args <- names(formals(run_nca))
+  expect_true(which(args == "checks") > which(args == "..."))
+  expect_true(which(args == "verbose") < which(args == "..."))
 })
