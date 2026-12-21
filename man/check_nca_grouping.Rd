@@ -24,7 +24,11 @@ indicating PK an dosing data.}
 
 \item{dictionary}{abridged data dictionary for the input dataset, specified
 as list object. Requires at least entries for \code{subject_id}, \code{time}, \code{conc},
-\code{dose}. Optional entries are: \code{visit}, \code{route}, and \code{duration}. \code{route}
+\code{dose}. Optional entries are: \code{visit}, \code{route}, \code{duration}, \code{time_nominal}
+and \code{lloq}. \code{time_nominal} should be a column in the PK data with the
+nominal (planned) sampling times (if also present in the dose data, it is
+used as the nominal dose time) and \code{lloq} a column with the lower limit of
+quantification, both are used for the checks (see \code{checks}). \code{route}
 should be a column in the dose data with the route of administration (e.g.
 "IV", "intravenous", "oral"); intravenous routes are mapped to PKNCA's
 "intravascular", all others to "extravascular". \code{duration} should be a

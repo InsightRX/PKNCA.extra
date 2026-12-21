@@ -86,7 +86,11 @@
 #' as-is.
 #' @param dictionary abridged data dictionary for the input dataset, specified
 #' as list object. Requires at least entries for `subject_id`, `time`, `conc`, 
-#' `dose`. Optional entries are: `visit`, `route`, and `duration`. `route`
+#' `dose`. Optional entries are: `visit`, `route`, `duration`, `time_nominal`
+#' and `lloq`. `time_nominal` should be a column in the PK data with the
+#' nominal (planned) sampling times (if also present in the dose data, it is
+#' used as the nominal dose time) and `lloq` a column with the lower limit of
+#' quantification, both are used for the checks (see `checks`). `route`
 #' should be a column in the dose data with the route of administration (e.g.
 #' "IV", "intravenous", "oral"); intravenous routes are mapped to PKNCA's
 #' "intravascular", all others to "extravascular". `duration` should be a
@@ -168,6 +172,14 @@
 #' @param format output as table in wide or long format.
 #' @param verbose verbose output?
 #' @param ... parameters passed to `PKNCA::pk.nca()`` function.
+#' @param checks perform quality checks on the NCA results? Either `FALSE`
+#' (default), `TRUE` to perform all checks, or a character vector with the
+#' names of the checks to perform. The output from `check_nca()` is attached
+#' to the results as attribute `checks`. Checks that compare actual to nominal
+#' sampling times require `time_nominal` to be specified in `dictionary`. Note
+#' that the leave-one-out check re-runs the NCA with each data point removed
+#' in turn, which takes roughly the time of the NCA itself multiplied by the
+#' number of data points per profile. Needs to be specified by name.
 #'
 #' @section Imputation:
 #'
@@ -323,7 +335,8 @@ run_nca <- function(
   path = NULL,
   check_grouping = FALSE,
   verbose = FALSE,
-  ...
+  ...,
+  checks = FALSE
 ) {
 
   ## arguments
@@ -429,6 +442,10 @@ run_nca <- function(
           dplyr::mutate(
             !!dictionary$time := 0
           )
+        ## the inferred dose is also planned at time 0
+        if(!is.null(dictionary$time_nominal) && dictionary$time_nominal %in% names(dose_data)) {
+          dose_data[[dictionary$time_nominal]] <- 0
+        }
       } else { # approach 4, only PK data
         nca_approach <- 4
         pk_data <- data
@@ -509,6 +526,9 @@ run_nca <- function(
     )
     if (!is.null(lambda_z_excl_col)) pknca_conc_args$exclude_half.life <- lambda_z_excl_col
     if (!is.null(lambda_z_incl_col)) pknca_conc_args$include_half.life <- lambda_z_incl_col
+    if (!is.null(dictionary$time_nominal) && dictionary$time_nominal %in% names(pk_data)) {
+      pknca_conc_args$time.nominal <- dictionary$time_nominal
+    }
     conc_obj <- do.call(PKNCA::PKNCAconc, pknca_conc_args)
   }, error = function(e) {
     msg <- ""
@@ -538,6 +558,9 @@ run_nca <- function(
     }
     if(!is.null(dictionary$duration) && dictionary$duration %in% names(dose_data)) {
       pknca_dose_args$duration <- dictionary$duration
+    }
+    if(!is.null(dictionary$time_nominal) && dictionary$time_nominal %in% names(dose_data)) {
+      pknca_dose_args$time.nominal <- dictionary$time_nominal
     }
     dose_obj <- do.call(PKNCA::PKNCAdose, pknca_dose_args)
   } else {
@@ -973,6 +996,27 @@ run_nca <- function(
   }
   ## Attach parameters dictionary
   attr(nca_output, "dictionary") <- dictionary
+
+  ## Quality checks on the NCA results
+  if(!isFALSE(checks) && !is.null(checks)) {
+    if(verbose) cli::cli_alert_info("Performing checks on NCA results")
+    check_args <- list(nca = res, verbose = verbose)
+    if(is.character(checks)) check_args$checks <- checks
+    if(!is.null(dictionary$lloq) && dictionary$lloq %in% names(pk_data)) {
+      check_args$lloq <- dictionary$lloq
+    }
+    ## a failing check should not prevent the NCA results from being returned
+    attr(nca_output, "checks") <- tryCatch(
+      do.call(check_nca, check_args),
+      error = function(e) {
+        cli::cli_warn(c(
+          "Checks on the NCA results could not be performed.",
+          "x" = conditionMessage(e)
+        ))
+        NULL
+      }
+    )
+  }
   
   time_end <- Sys.time()
   time_all <- round(as.numeric(time_end - time_start), 1)
