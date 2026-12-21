@@ -2,6 +2,7 @@
 
 export(PKNCA_impute_method_start_obs_c0_logslope)
 export(PKNCA_impute_method_start_obs_predose_conc0)
+export(check_nca)
 export(check_nca_grouping)
 export(create_nca_table)
 export(get_nca_individual_fits)

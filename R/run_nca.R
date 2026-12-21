@@ -86,7 +86,10 @@
 #' as-is.
 #' @param dictionary abridged data dictionary for the input dataset, specified
 #' as list object. Requires at least entries for `subject_id`, `time`, `conc`, 
-#' `dose`. Optional entries are: `visit`, `route`, and `duration`. `route`
+#' `dose`. Optional entries are: `visit`, `route`, `duration`, `time_nominal`
+#' and `lloq`. `time_nominal` should be a column in the PK data with the
+#' nominal (planned) sampling times and `lloq` a column with the lower limit of
+#' quantification, both are used for the checks (see `checks`). `route`
 #' should be a column in the dose data with the route of administration (e.g.
 #' "IV", "intravenous", "oral"); intravenous routes are mapped to PKNCA's
 #' "intravascular", all others to "extravascular". `duration` should be a
@@ -166,6 +169,14 @@
 #' @param no_dots if `TRUE` (default) will replace any dots in parameter names
 #' (e.g. `aucinf.obs`) with underscores (`aucinf_obs`).
 #' @param format output as table in wide or long format.
+#' @param checks perform quality checks on the NCA results? Either `FALSE`
+#' (default), `TRUE` to perform all checks, or a character vector with the
+#' names of the checks to perform. The output from `check_nca()` is attached
+#' to the results as attribute `checks`. Checks that compare actual to nominal
+#' sampling times require `time_nominal` to be specified in `dictionary`. Note
+#' that the leave-one-out check re-runs the NCA with each data point removed
+#' in turn, which takes roughly the time of the NCA itself multiplied by the
+#' number of data points per profile.
 #' @param verbose verbose output?
 #' @param ... parameters passed to `PKNCA::pk.nca()`` function.
 #'
@@ -322,6 +333,7 @@ run_nca <- function(
   no_dots = TRUE,
   path = NULL,
   check_grouping = FALSE,
+  checks = FALSE,
   verbose = FALSE,
   ...
 ) {
@@ -509,6 +521,9 @@ run_nca <- function(
     )
     if (!is.null(lambda_z_excl_col)) pknca_conc_args$exclude_half.life <- lambda_z_excl_col
     if (!is.null(lambda_z_incl_col)) pknca_conc_args$include_half.life <- lambda_z_incl_col
+    if (!is.null(dictionary$time_nominal) && dictionary$time_nominal %in% names(pk_data)) {
+      pknca_conc_args$time.nominal <- dictionary$time_nominal
+    }
     conc_obj <- do.call(PKNCA::PKNCAconc, pknca_conc_args)
   }, error = function(e) {
     msg <- ""
@@ -973,6 +988,17 @@ run_nca <- function(
   }
   ## Attach parameters dictionary
   attr(nca_output, "dictionary") <- dictionary
+
+  ## Quality checks on the NCA results
+  if(!isFALSE(checks) && !is.null(checks)) {
+    if(verbose) cli::cli_alert_info("Performing checks on NCA results")
+    check_args <- list(nca = res, verbose = verbose)
+    if(is.character(checks)) check_args$checks <- checks
+    if(!is.null(dictionary$lloq) && dictionary$lloq %in% names(pk_data)) {
+      check_args$lloq <- dictionary$lloq
+    }
+    attr(nca_output, "checks") <- do.call(check_nca, check_args)
+  }
   
   time_end <- Sys.time()
   time_all <- round(as.numeric(time_end - time_start), 1)

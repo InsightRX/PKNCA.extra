@@ -28,6 +28,7 @@ run_nca(
   no_dots = TRUE,
   path = NULL,
   check_grouping = FALSE,
+  checks = FALSE,
   verbose = FALSE,
   ...
 )
@@ -45,7 +46,10 @@ input / output data.}
 
 \item{dictionary}{abridged data dictionary for the input dataset, specified
 as list object. Requires at least entries for \code{subject_id}, \code{time}, \code{conc},
-\code{dose}. Optional entries are: \code{visit}, \code{route}, and \code{duration}. \code{route}
+\code{dose}. Optional entries are: \code{visit}, \code{route}, \code{duration}, \code{time_nominal}
+and \code{lloq}. \code{time_nominal} should be a column in the PK data with the
+nominal (planned) sampling times and \code{lloq} a column with the lower limit of
+quantification, both are used for the checks (see \code{checks}). \code{route}
 should be a column in the dose data with the route of administration (e.g.
 "IV", "intravenous", "oral"); intravenous routes are mapped to PKNCA's
 "intravascular", all others to "extravascular". \code{duration} should be a
@@ -194,6 +198,15 @@ Other options may be added in future. Default is:
 likely to be correct for NCA, and is not creating groups that are too small
 for NCA to be able to calculate half-life and other parameters.
 See \code{check_nca_grouping()} for details.}
+
+\item{checks}{perform quality checks on the NCA results? Either \code{FALSE}
+(default), \code{TRUE} to perform all checks, or a character vector with the
+names of the checks to perform. The output from \code{check_nca()} is attached
+to the results as attribute \code{checks}. Checks that compare actual to nominal
+sampling times require \code{time_nominal} to be specified in \code{dictionary}. Note
+that the leave-one-out check re-runs the NCA with each data point removed
+in turn, which takes roughly the time of the NCA itself multiplied by the
+number of data points per profile.}
 
 \item{verbose}{verbose output?}
 
